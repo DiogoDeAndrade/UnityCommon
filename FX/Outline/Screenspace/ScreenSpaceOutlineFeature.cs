@@ -27,6 +27,11 @@ namespace UC
     /// transparency doesn't matter, because the mask records coverage rather than blending; and no material
     /// on the object is touched, cloned or restored.
     ///
+    /// The mask is normally drawn with one shared material, which knows nothing about a shader that moves its
+    /// vertices. Such a shader can carry its own mask pass (LightMode <see cref="CustomMaskLightMode"/>, see
+    /// ScreenSpaceOutlineMask.hlsl), and the feature draws that pass with the object's own material instead, so
+    /// the silhouette follows the displaced geometry.
+    ///
     /// The mask pass runs after transparents (where scene depth is still around for the occlusion test) and
     /// the resolve after post-processing by default, so bloom can't turn the outline into a glow.
     /// </remarks>
@@ -63,6 +68,10 @@ namespace UC
         private bool            alphaClip = false;
         [SerializeField, Tooltip("Tolerance (world units) for both depth tests. The mask draws the object's own geometry, so its depth equals the scene depth it is compared against - without a little slack, precision noise punches holes in the mask.")]
         private float           depthBias = 0.02f;
+
+        /// <summary>LightMode tag of the pass a shader provides to draw its own silhouette into the mask -
+        /// for shaders that displace their vertices, which the shared mask material can't reproduce.</summary>
+        public const string CustomMaskLightMode = "ScreenSpaceOutlineMask";
 
         const string kMaskShaderName    = "Unity Common/Effects/Screen Space Outline Mask";
         const string kResolveShaderName = "Unity Common/Effects/Screen Space Outline Resolve";
@@ -173,18 +182,28 @@ namespace UC
         }
 
         /// <summary>
-        /// Picks the material each submesh is drawn into the mask with.
+        /// Picks the material (and pass) each submesh is drawn into the mask with.
         /// </summary>
         /// <remarks>
-        /// Everything shares one material, except alpha-clipped submeshes: those need their own texture in the
-        /// shader, and DrawRenderer takes no property block, so a per-source-material copy is the only way to
-        /// vary it per draw. Only materials that actually have alpha clipping ENABLED get one - which is what
+        /// Everything shares one material, with two exceptions. A source material whose shader has its own
+        /// mask pass (<see cref="CustomMaskLightMode"/>) is drawn with that pass, because only its own vertex
+        /// function knows how it displaces the geometry. And alpha-clipped submeshes need their own texture in
+        /// the shader, and DrawRenderer takes no property block, so a per-source-material copy is the only way
+        /// to vary it per draw. Only materials that actually have alpha clipping ENABLED get one - which is what
         /// keeps a transparent glass submesh (low alpha, no clipping) in the silhouette where it belongs.
         /// </remarks>
         class MaskMaterials
         {
+            [NoAutoStaticsCleanup]
+            static readonly ShaderTagId kLightModeTag  = new("LightMode");
+            [NoAutoStaticsCleanup]
+            static readonly ShaderTagId kCustomMaskTag = new(CustomMaskLightMode);
+
             readonly Dictionary<Material, Material> variants = new();
             readonly List<Material>                 sourceMaterials = new();
+            // Shader -> index of its custom mask pass, or -1. Rebuilt every frame, so a shader recompiled in
+            // the editor (same Shader object, different passes) is picked up straight away.
+            readonly Dictionary<Shader, int>        customPasses = new();
 
             Material    baseMaterial;
             bool        alphaClip;
@@ -195,6 +214,8 @@ namespace UC
 
                 this.baseMaterial = baseMaterial;
                 this.alphaClip    = alphaClip;
+
+                customPasses.Clear();
 
                 // Variants are built here, on the CPU side of the frame, rather than lazily while the draws
                 // are being recorded: creating a material triggers shader variant compilation the first time,
@@ -220,6 +241,9 @@ namespace UC
 
             Material EnsureVariant(Material source)
             {
+                if (!source) return null;
+                // A shader with its own mask pass handles its own silhouette - clipping included.
+                if (GetCustomPass(source) >= 0) return null;
                 if (!UsesAlphaClip(source)) return null;
                 if (variants.TryGetValue(source, out var variant) && variant) return variant;
 
@@ -237,23 +261,55 @@ namespace UC
             /// <summary>Called once per renderer, before its submeshes are drawn.</summary>
             public void BeginRenderer(Renderer renderer)
             {
+                // The list overload doesn't allocate, unlike sharedMaterials. Always needed now: any source
+                // material may carry its own mask pass.
                 sourceMaterials.Clear();
-                if (!alphaClip) return;   // nothing needs the source materials
-
-                // The list overload doesn't allocate, unlike sharedMaterials.
                 renderer.GetSharedMaterials(sourceMaterials);
             }
 
             /// <summary>Lookup only - anything not prewarmed just draws with the shared material.</summary>
-            public Material GetForSubMesh(int subMesh)
+            public Material GetForSubMesh(int subMesh, out int pass)
             {
-                if (!alphaClip) return baseMaterial;
+                pass = 0;
                 if ((subMesh < 0) || (subMesh >= sourceMaterials.Count)) return baseMaterial;
 
                 var source = sourceMaterials[subMesh];
                 if (!source) return baseMaterial;
 
+                int customPass = GetCustomPass(source);
+                if (customPass >= 0)
+                {
+                    pass = customPass;
+                    return source;
+                }
+
+                if (!alphaClip) return baseMaterial;
+
                 return (variants.TryGetValue(source, out var variant) && variant) ? variant : baseMaterial;
+            }
+
+            /// <summary>Index of the source material's own mask pass in its active SubShader (the one
+            /// DrawRenderer indexes), or -1. Looked up by LightMode tag rather than pass name, since tag values
+            /// compare exactly while pass names don't reliably keep their case.</summary>
+            int GetCustomPass(Material source)
+            {
+                var shader = source.shader;
+                if (!shader) return -1;
+                if (customPasses.TryGetValue(shader, out int index)) return index;
+
+                index = -1;
+                for (int i = 0; i < shader.passCount; i++)
+                {
+                    if (shader.FindPassTagValue(i, kLightModeTag) == kCustomMaskTag)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+
+                customPasses[shader] = index;
+
+                return index;
             }
 
             public void Dispose()
@@ -267,6 +323,7 @@ namespace UC
                 foreach (var variant in variants.Values) CoreUtils.Destroy(variant);
 
                 variants.Clear();
+                customPasses.Clear();
             }
 
             static bool UsesAlphaClip(Material material)
@@ -427,7 +484,10 @@ namespace UC
                         data.materials.BeginRenderer(renderer);
 
                         for (int i = 0; i < subMeshCount; i++)
-                            cmd.DrawRenderer(renderer, data.materials.GetForSubMesh(i), i, 0);
+                        {
+                            var material = data.materials.GetForSubMesh(i, out int pass);
+                            cmd.DrawRenderer(renderer, material, i, pass);
+                        }
                     }
                 }
             }

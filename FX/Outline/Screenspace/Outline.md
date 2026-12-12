@@ -69,6 +69,55 @@ OutlineRegistry.Unregister(target);     // outline off
 Useful when the renderer list already exists somewhere else (an entity that keeps a filtered list, a pooled
 object) - the component is only a convenience wrapper around exactly this.
 
+## Shaders that move their vertices
+
+The mask is drawn with one shared material, so it rasterizes the mesh as stored. A shader that displaces its
+vertices (a wobble, wind, a vertex-animated surface) would get an outline traced around the *undisplaced*
+shape. Such a shader can draw its own silhouette instead: give it a pass tagged
+`"LightMode" = "ScreenSpaceOutlineMask"` (`ScreenSpaceOutlineFeature.CustomMaskLightMode`), and the feature
+draws that pass with the object's own material - so the displacement, and the material's own parameters for
+it, come along.
+
+```hlsl
+Pass
+{
+    Name "ScreenSpaceOutlineMask"
+    Tags { "LightMode" = "ScreenSpaceOutlineMask" }
+
+    ZTest Always
+    ZWrite Off
+    Cull Off
+
+    HLSLPROGRAM
+    #pragma vertex   vert
+    #pragma fragment frag
+    #include "<path to UnityCommon>/FX/Outline/Screenspace/Resources/ScreenSpaceOutlineMask.hlsl"
+
+    struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; };
+    struct Varyings   { float4 positionCS : SV_POSITION; float eyeDepth : TEXCOORD0; };
+
+    Varyings vert(Attributes IN)
+    {
+        Varyings OUT;
+        float3 positionWS = TransformObjectToWorld(MyDisplacement(IN.positionOS.xyz, IN.normalOS));
+        OUT.positionCS = TransformWorldToHClip(positionWS);
+        OUT.eyeDepth   = OutlineEyeDepth(positionWS);
+        return OUT;
+    }
+
+    half4 frag(Varyings IN) : SV_Target { return OutlineMaskFragment(IN.positionCS, IN.eyeDepth); }
+    ENDHLSL
+}
+```
+
+- Run the **same** displacement the shader's other passes use, including its `DepthOnly` pass - the
+  `VisibleOnly` test compares against the depth texture, so a silhouette and a depth that disagree punch holes.
+- `OutlineMaskFragment` does the occlusion test, the width conversion and the encoding; the per-object values
+  it reads are globals the feature sets between draws, so they stay out of `UnityPerMaterial`.
+- URP never draws a pass with that LightMode on its own, so the pass costs nothing outside the mask.
+- The pass replaces the feature's alpha-clip handling for that material: clip in it yourself if you need to.
+- The include path is the absolute project path, so it depends on where UnityCommon sits in the project.
+
 ## How the parameters survive the pass
 
 The mask is a single RGBA8 target holding, per pixel, `RGB` = the object's outline color and

@@ -8,6 +8,8 @@
 //
 // The width is normalized here, in the fragment shader, which is what lets a width authored in world units
 // become a pixel width that varies with distance while the resolve pass stays completely unaware of the mode.
+// That fragment logic lives in ScreenSpaceOutlineMask.hlsl, so shaders that displace their vertices can draw
+// their own silhouette with it (see that file).
 //
 // The material properties (_BaseMap, _Cutoff) are only used by the alpha-clip variant: when the feature has
 // Alpha Clip on, it hands alpha-clipped renderers their own material copy carrying their source texture,
@@ -46,13 +48,7 @@ Shader "Unity Common/Effects/Screen Space Outline Mask"
             #pragma multi_compile _ _OUTLINE_ALPHATEST
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #include "ScreenSpaceOutlineCommon.hlsl"
-
-            float4  _OutlineColor;
-            // x = width (pixels, or world units in world mode), y = 1 when the depth test is on,
-            // z = 1 in world-space width mode, w = the feature's Max Width in pixels
-            float4  _OutlineParams;
-            float   _OutlineDepthBias;
+            #include "ScreenSpaceOutlineMask.hlsl"
 
             #if defined(_OUTLINE_ALPHATEST)
                 TEXTURE2D(_BaseMap);
@@ -86,11 +82,9 @@ Shader "Unity Common/Effects/Screen Space Outline Mask"
                 UNITY_TRANSFER_INSTANCE_ID(IN, OUT);
 
                 float3 positionWS = TransformObjectToWorld(IN.positionOS.xyz);
-                float3 positionVS = TransformWorldToView(positionWS);
 
                 OUT.positionCS = TransformWorldToHClip(positionWS);
-                // View space looks down -z, so this is distance in front of the camera.
-                OUT.eyeDepth = -positionVS.z;
+                OUT.eyeDepth   = OutlineEyeDepth(positionWS);
 
                 #if defined(_OUTLINE_ALPHATEST)
                     OUT.uv = TRANSFORM_TEX(IN.uv, _BaseMap);
@@ -112,20 +106,7 @@ Shader "Unity Common/Effects/Screen Space Outline Mask"
                     if (alpha < _Cutoff) discard;
                 #endif
 
-                if (_OutlineParams.y > 0.5)
-                {
-                    // Behind the scene means this part of the object is hidden, so it contributes no
-                    // silhouette. The bias absorbs the exact-equality case: for a visible opaque object the
-                    // mask rasterizes the very same triangles that wrote the depth buffer.
-                    if (IN.eyeDepth > OutlineSceneEyeDepth(IN.positionCS.xy) + _OutlineDepthBias) discard;
-                }
-
-                float width = _OutlineParams.x;
-                if (_OutlineParams.z > 0.5) width *= OutlinePixelsPerWorldUnit(IN.eyeDepth);
-
-                // Clamped by Max Width because that is what bounds the resolve kernel - a width the kernel
-                // can't reach would just be a lie.
-                return half4(_OutlineColor.rgb, saturate(width / max(_OutlineParams.w, 1e-4)));
+                return OutlineMaskFragment(IN.positionCS, IN.eyeDepth);
             }
             ENDHLSL
         }
