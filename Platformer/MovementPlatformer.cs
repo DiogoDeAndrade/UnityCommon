@@ -9,6 +9,11 @@ namespace UC
     [RequireComponent(typeof(Rigidbody2D))]
     public class MovementPlatformer : MonoBehaviour
     {
+        public delegate void OnJump();
+        public event OnJump onJump;
+        public delegate void OnLand();
+        public event OnLand onLand;
+
         public enum FlipBehaviour
         {
             None = 0,
@@ -59,6 +64,8 @@ namespace UC
         private InputControl jumpInput;
         [SerializeField]
         private bool enableAirControl = true;
+        [SerializeField]
+        private bool airJumpRedirect = false;
         [SerializeField]
         private HorizontalControl airHorizontalControl = HorizontalControl.Velocity;
         [SerializeField]
@@ -117,6 +124,7 @@ namespace UC
         private string isClimbingParameter;
 
         public bool isGrounded { get; private set; }
+        public bool isActuallyGrounded => actualIsGrounded;
         public bool isClimbing { get; private set; }
         private SpriteRenderer spriteRenderer;
         private int currentJumpCount;
@@ -149,7 +157,7 @@ namespace UC
         public void SetGlideMaxTime(float v) { glideMaxTime = v; }
         public float GetGlideMaxTime() => glideMaxTime;
 
-        public bool needNewInputSystem => (horizontalInput.type == InputControl.InputType.NewInput);
+        public bool needNewInputSystem => (horizontalInput.type == InputControl.InputType.NewInput);        
 
         protected Rigidbody2D rb;
 
@@ -294,11 +302,21 @@ namespace UC
                 snd?.Play();
             }
 
-            rb.linearVelocity = new Vector2(rb.linearVelocity.x, speed.y);
+            float vx = rb.linearVelocityX;
+
+            if ((!isGrounded) && (airJumpRedirect))
+            {
+                float input = horizontalInput.GetAxis();
+                if (Mathf.Abs(input) > inputEpsilonZero) vx = Mathf.Sign(input) * speed.x;
+            }
+
+            rb.linearVelocity = new Vector2(vx, speed.y);
             jumpBufferingTimer = 0.0f;
             coyoteTimer = 0;
             jumpTime = Time.time;
             currentJumpCount--;
+
+            onJump?.Invoke();
         }
 
         public void Bounce(float multiplier)
@@ -352,7 +370,8 @@ namespace UC
             {
                 rb.gravityScale = (disableGravityWhenGrounded) ? (0.0f) : (groundedGravity);
 
-                currentJumpCount = maxJumpCount;
+                ResetJump();
+
                 if ((airCollider != groundCollider) && (airCollider) && (groundCollider))
                 {
                     airCollider.enabled = false;
@@ -463,6 +482,8 @@ namespace UC
 
         void UpdateGroundState()
         {
+            bool prevIsGrounded = actualIsGrounded;
+
             if (groundCheckCollider)
             {
                 ContactFilter2D contactFilter = new ContactFilter2D();
@@ -477,6 +498,11 @@ namespace UC
                     actualIsGrounded = true;
                     isGrounded = true;
                     coyoteTimer = coyoteTime;
+
+                    if (!prevIsGrounded)
+                    {
+                        onLand?.Invoke();
+                    }
                     return;
                 }
                 else
@@ -534,6 +560,11 @@ namespace UC
         {
             if (airCollider) airCollider.enabled = v;
             if (groundCollider) groundCollider.enabled = v;
+        }
+
+        public void ResetJump(int count = -1)
+        {
+            currentJumpCount = (count == -1) ? (maxJumpCount) : (count);
         }
     }
 }
